@@ -239,8 +239,8 @@ pub enum Error {
 
 /// Configure kTLS for this socket. If this call succeeds, data can be written
 /// and read from this socket, and the kernel takes care of encryption
-/// transparently. I'm not clear how rekeying is handled (probably via control
-/// messages, but can't find a code sample for it).
+/// transparently. This buffered conversion does not retain rekeying state;
+/// use [`KtlsStream::from_unbuffered_server`] for TLS 1.3 key update support.
 ///
 /// The inner IO type must be wrapped in [CorkStream] since it's the only way
 /// to drain a rustls stream cleanly. See its documentation for details.
@@ -263,7 +263,8 @@ where
 
 /// Configure kTLS for this socket. If this call succeeds, data can be
 /// written and read from this socket, and the kernel takes care of encryption
-/// (and key updates, etc.) transparently.
+/// transparently. This buffered conversion does not retain rekeying state;
+/// use [`KtlsStream::from_unbuffered_client`] for TLS 1.3 key update support.
 ///
 /// The inner IO type must be wrapped in [CorkStream] since it's the only way
 /// to drain a rustls stream cleanly. See its documentation for details.

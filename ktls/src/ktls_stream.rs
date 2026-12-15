@@ -5,10 +5,11 @@ use std::task;
 
 use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, SockaddrIn, TlsGetRecordType};
 use num_enum::FromPrimitive;
+use rustls::kernel::KernelConnection;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::ffi::send_close_notify;
-use crate::{AsyncReadReady, AsyncWriteReady};
+use crate::ffi::{send_close_notify, send_key_update, setup_tls_info, Direction};
+use crate::{AsyncReadReady, AsyncWriteReady, CryptoInfo};
 
 pin_project_lite::pin_project! {
     /// High-level interface for data and control messages received from the kernel.
@@ -289,21 +290,168 @@ pub enum KtlsControlRecord {
     Unknown,
 }
 
+enum KernelState {
+    Client(KernelConnection<rustls::client::ClientConnectionData>),
+    Server(KernelConnection<rustls::server::ServerConnectionData>),
+}
+
+impl KernelState {
+    fn update(&mut self, fd: std::os::fd::RawFd, direction: Direction) -> io::Result<()> {
+        let (suite, secrets) = match self {
+            Self::Client(conn) => (
+                conn.negotiated_cipher_suite(),
+                match direction {
+                    Direction::Rx => conn.update_rx_secret(),
+                    Direction::Tx => conn.update_tx_secret(),
+                },
+            ),
+            Self::Server(conn) => (
+                conn.negotiated_cipher_suite(),
+                match direction {
+                    Direction::Rx => conn.update_rx_secret(),
+                    Direction::Tx => conn.update_tx_secret(),
+                },
+            ),
+        };
+        let secrets = secrets.map_err(io::Error::other)?;
+        let crypto = CryptoInfo::from_rustls(suite, secrets).map_err(io::Error::other)?;
+        setup_tls_info(fd, direction, crypto).map_err(io::Error::other)
+    }
+}
+
 pin_project_lite::pin_project! {
 pub struct KtlsStream<IO: AsRawFd> {
     #[pin]
     interface: KtlsInterface<IO>,
+    kernel: Option<KernelState>,
+    pending_key_update: bool,
+    failed: bool,
 }
 }
 
 impl<IO: AsRawFd> KtlsStream<IO> {
+    /// Wrap an already configured socket without retaining rekeying state.
+    /// Use the unbuffered constructors to support TLS 1.3 key updates.
     pub fn new(inner: IO, drained: Option<Vec<u8>>) -> Self {
         Self {
             interface: KtlsInterface::new(inner, drained),
+            kernel: None,
+            pending_key_update: false,
+            failed: false,
         }
     }
 
-    /// Return the underlying interface
+    /// Configure kTLS from a completed unbuffered client handshake.
+    ///
+    /// Drive the connection to `ConnectionState::WriteTraffic`, transmit all
+    /// pending handshake output, and enable secret extraction in its config.
+    /// Any received TLS bytes must have been processed before calling this.
+    /// On failure the connection and socket are consumed.
+    pub fn from_unbuffered_client(
+        inner: IO,
+        conn: rustls::client::UnbufferedClientConnection,
+    ) -> Result<Self, crate::Error> {
+        let (secrets, kernel) = conn
+            .dangerous_into_kernel_connection()
+            .map_err(crate::Error::ExportSecrets)?;
+        Self::with_kernel(
+            inner,
+            secrets,
+            kernel.negotiated_cipher_suite(),
+            KernelState::Client(kernel),
+        )
+    }
+
+    /// Configure kTLS from a completed unbuffered server handshake.
+    ///
+    /// Has the same prerequisites as [`Self::from_unbuffered_client`].
+    pub fn from_unbuffered_server(
+        inner: IO,
+        conn: rustls::server::UnbufferedServerConnection,
+    ) -> Result<Self, crate::Error> {
+        let (secrets, kernel) = conn
+            .dangerous_into_kernel_connection()
+            .map_err(crate::Error::ExportSecrets)?;
+        Self::with_kernel(
+            inner,
+            secrets,
+            kernel.negotiated_cipher_suite(),
+            KernelState::Server(kernel),
+        )
+    }
+
+    fn with_kernel(
+        inner: IO,
+        secrets: rustls::ExtractedSecrets,
+        suite: rustls::SupportedCipherSuite,
+        kernel: KernelState,
+    ) -> Result<Self, crate::Error> {
+        let tx = CryptoInfo::from_rustls(suite, secrets.tx)?;
+        let rx = CryptoInfo::from_rustls(suite, secrets.rx)?;
+        crate::ffi::setup_ulp(inner.as_raw_fd()).map_err(crate::Error::UlpError)?;
+        setup_tls_info(inner.as_raw_fd(), Direction::Tx, tx)?;
+        setup_tls_info(inner.as_raw_fd(), Direction::Rx, rx)?;
+        let mut stream = Self::new(inner, None);
+        stream.kernel = Some(kernel);
+        Ok(stream)
+    }
+
+    // The flag lives in the stream so dropping a pending read cannot drop a
+    // required response. Writes, flushes, and shutdown drive it as well.
+    fn poll_key_update(
+        self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> task::Poll<io::Result<()>>
+    where
+        IO: AsyncWriteReady,
+    {
+        let this = self.project();
+        if *this.failed {
+            return task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        while *this.pending_key_update {
+            match task::ready!(this
+                .interface
+                .get_ref()
+                .poll_write_ready(cx))
+            {
+                Ok(()) => (),
+                Err(e) => {
+                    *this.failed = true;
+                    return task::Poll::Ready(Err(e));
+                }
+            }
+            let fd = this.interface.as_raw_fd();
+            match this
+                .interface
+                .get_ref()
+                .try_write_io(|| send_key_update(fd))
+            {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => {
+                    *this.failed = true;
+                    return task::Poll::Ready(Err(e));
+                }
+                Ok(()) => (),
+            }
+            // The response was encrypted with the old TX key. Install the new
+            // key before any more application data can be written.
+            let result = this
+                .kernel
+                .as_mut()
+                .expect("pending update requires kernel state")
+                .update(fd, Direction::Tx);
+            if let Err(e) = result {
+                *this.failed = true;
+                return task::Poll::Ready(Err(e));
+            }
+            *this.pending_key_update = false;
+        }
+        task::Poll::Ready(Ok(()))
+    }
+
+    /// Return the underlying interface, discarding rustls key-management state.
+    /// The caller becomes responsible for processing future key updates.
     pub fn into_interface(self) -> KtlsInterface<IO> {
         self.interface
     }
@@ -338,19 +486,28 @@ impl<IO: AsRawFd> AsMut<KtlsInterface<IO>> for KtlsStream<IO> {
 
 impl<IO> AsyncRead for KtlsStream<IO>
 where
-    IO: AsRawFd + AsyncRead + AsyncReadReady,
+    IO: AsRawFd + AsyncRead + AsyncReadReady + AsyncWriteReady,
 {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> task::Poll<io::Result<()>> {
-        let mut this = self.project();
+        let mut this = self;
         loop {
-            let res = this
+            task::ready!(this.as_mut().poll_key_update(cx))?;
+            let mut projected = this.as_mut().project();
+            let res = match projected
                 .interface
                 .as_mut()
-                .poll_read(cx, buf)?;
+                .poll_read(cx, buf)
+            {
+                task::Poll::Ready(Err(e)) => {
+                    *projected.failed = true;
+                    return task::Poll::Ready(Err(e));
+                }
+                result => result.map(|r| r.expect("errors handled above")),
+            };
             let task::Poll::Ready(Some(record)) = res else {
                 return res.map(|_| Ok(()));
             };
@@ -362,7 +519,11 @@ where
                         // close_notify
                         (_, TlsAlertDescription::CloseNotify) | (TlsAlertLevel::Fatal, _) => {
                             tracing::trace!(?level, ?description, "got TLS alert");
-                            if let Err(e) = this.interface.as_mut().notify_closed() {
+                            if let Err(e) = projected
+                                .interface
+                                .as_mut()
+                                .notify_closed()
+                            {
                                 // This can fail in case of a full send buffer (EAGAIN),
                                 // or a dead socket. Ignore the error, as replying with
                                 // close_notify is best-effort.
@@ -379,10 +540,18 @@ where
                         }
                     }
                 }
-                KtlsControlRecord::KeyUpdate(_) => return task::Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "peer sent a TLS 1.3 KeyUpdate, which is currently unsupported by the ktls crate",
-                ))),
+                KtlsControlRecord::KeyUpdate(request) => {
+                    let Some(kernel) = projected.kernel.as_mut() else {
+                        *projected.failed = true;
+                        return task::Poll::Ready(Err(io::Error::new(io::ErrorKind::Unsupported,
+                            "peer sent a TLS 1.3 KeyUpdate; construct KtlsStream from an unbuffered connection to enable rekeying")));
+                    };
+                    if let Err(e) = kernel.update(projected.interface.as_raw_fd(), Direction::Rx) {
+                        *projected.failed = true;
+                        return task::Poll::Ready(Err(e));
+                    }
+                    *projected.pending_key_update = request == TlsKeyUpdateRequest::UpdateRequested;
+                }
                 KtlsControlRecord::Unknown => {} // ignore record and continue looping
             }
         }
@@ -394,26 +563,29 @@ where
     IO: AsRawFd + AsyncWrite + AsyncWriteReady,
 {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
         buf: &[u8],
     ) -> task::Poll<Result<usize, io::Error>> {
+        task::ready!(self.as_mut().poll_key_update(cx))?;
         let this = self.project();
         this.interface.poll_write(cx, buf)
     }
 
     fn poll_flush(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
     ) -> task::Poll<Result<(), io::Error>> {
+        task::ready!(self.as_mut().poll_key_update(cx))?;
         let this = self.project();
         this.interface.poll_flush(cx)
     }
 
     fn poll_shutdown(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut task::Context<'_>,
     ) -> task::Poll<Result<(), io::Error>> {
+        task::ready!(self.as_mut().poll_key_update(cx))?;
         let this = self.project();
         this.interface.poll_shutdown(cx)
     }

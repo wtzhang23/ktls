@@ -744,11 +744,10 @@ async fn read_returns_eof_when_close_notify_reply_would_block() {
     jh.await.unwrap();
 }
 
-/// The kernel cannot switch traffic keys, so a peer-initiated TLS 1.3
-/// KeyUpdate must fail reads with a clear error instead of the opaque
-/// decrypt failures every later read would produce.
+/// Buffered tokio-rustls conversion cannot retain rekeying state. Its
+/// KeyUpdate error should explain how to enable support.
 #[tokio::test]
-async fn key_update_fails_reads_with_clear_error() {
+async fn buffered_conversion_rejects_key_update_with_clear_error() {
     let cipher_suite = KtlsCipherSuite {
         version: KtlsVersion::TLS13,
         typ: KtlsCipherType::AesGcm128,

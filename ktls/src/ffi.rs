@@ -291,3 +291,30 @@ pub fn send_close_notify(fd: RawFd) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Send a complete KeyUpdate notification under the current TX key.
+pub(crate) fn send_key_update(fd: RawFd) -> std::io::Result<()> {
+    let mut data = [24u8, 0, 0, 1, 0];
+    let mut cmsg = Cmsg::new(SOL_TLS, TLS_SET_RECORD_TYPE, [22]);
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr().cast(),
+        iov_len: data.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = (&mut cmsg as *mut Cmsg<1>).cast();
+    msg.msg_controllen = std::mem::size_of_val(&cmsg);
+    // Avoid SIGPIPE if the peer closes while a response is pending.
+    let ret = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+    if ret < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if ret as usize != data.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "partial TLS KeyUpdate write",
+        ));
+    }
+    Ok(())
+}
