@@ -967,3 +967,46 @@ async fn shutdown_retries_close_notify_when_send_buffer_full() {
 
     jh.await.unwrap();
 }
+
+#[tokio::test]
+async fn interface_reports_alert_separately_from_application_data() {
+    let (server, mut client) = ktls_server_rustls_client(KtlsCipherSuite {
+        version: KtlsVersion::TLS13,
+        typ: KtlsCipherType::AesGcm128,
+    })
+    .await;
+    let mut interface = server.into_interface();
+    client
+        .write_all(b"hello")
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    while received.len() < 5 {
+        let mut storage = [0; 2];
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        let record = futures_util::future::poll_fn(|cx| {
+            std::pin::Pin::new(&mut interface).poll_read(cx, &mut buf)
+        })
+        .await
+        .unwrap();
+        assert_eq!(record, None);
+        received.extend_from_slice(buf.filled());
+    }
+    assert_eq!(received, b"hello");
+    client.shutdown().await.unwrap();
+    let mut storage = [0; 16];
+    let mut buf = tokio::io::ReadBuf::new(&mut storage);
+    let record = futures_util::future::poll_fn(|cx| {
+        std::pin::Pin::new(&mut interface).poll_read(cx, &mut buf)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        record,
+        Some(ktls::KtlsControlRecord::Alert(
+            ktls::TlsAlertLevel::Warning,
+            ktls::TlsAlertDescription::CloseNotify
+        ))
+    );
+    assert!(buf.filled().is_empty());
+}

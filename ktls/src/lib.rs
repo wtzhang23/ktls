@@ -28,7 +28,9 @@ pub use crate::async_ready::{AsyncReadReady, AsyncWriteReady};
 pub use crate::cork_stream::CorkStream;
 pub use crate::ffi::CryptoInfo;
 use crate::ffi::{setup_tls_info, setup_ulp, KtlsCompatibilityError};
-pub use crate::ktls_stream::KtlsStream;
+pub use crate::ktls_stream::{
+    KtlsControlRecord, KtlsInterface, KtlsStream, TlsAlertDescription, TlsAlertLevel,
+};
 
 #[derive(Debug, Default)]
 pub struct CompatibleCiphers {
