@@ -571,8 +571,8 @@ async fn control_records_across_stack_buffer_boundary() {
             .into_interface();
         let mut tx = KtlsStream::from_unbuffered_server(tx, server).unwrap();
 
-        // An ignored handshake record must be consumed exactly once, even
-        // after a larger record has grown the reusable buffer.
+        // Each handshake record must be consumed exactly once, even when
+        // consecutive records cross the inline buffer boundary.
         for len in [255, 256, 257, 16384, 513, 256] {
             let mut record = vec![0; len];
             record[0] = 4; // NewSessionTicket

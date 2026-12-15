@@ -12,9 +12,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::ffi::{send_close_notify, send_key_update, setup_tls_info, Direction};
 use crate::{AsyncReadReady, AsyncWriteReady, CryptoInfo};
 
-const INLINE_CONTROL_SIZE: usize = 256;
-type ControlBuffer = SmallVec<[u8; INLINE_CONTROL_SIZE]>;
-
 pin_project_lite::pin_project! {
     /// High-level interface for data and control messages received from the kernel.
     pub struct KtlsInterface<IO>
@@ -26,7 +23,6 @@ pin_project_lite::pin_project! {
         write_closed: bool,
         read_closed: bool,
         drained: Option<(usize, Vec<u8>)>,
-        control_data: ControlBuffer,
     }
 }
 
@@ -40,7 +36,6 @@ where
             write_closed: false,
             read_closed: false,
             drained: drained.map(|drained| (0, drained)),
-            control_data: ControlBuffer::from_buf([0; INLINE_CONTROL_SIZE]),
         }
     }
 
@@ -111,9 +106,7 @@ where
         if let task::Poll::Ready(Err(e)) = &read_res {
             // A plain read returns EIO when kTLS has a control record queued.
             if e.raw_os_error() == Some(libc::EIO) {
-                return task::Poll::Ready(
-                    read_control_record(this.inner.as_raw_fd(), this.control_data).map(Some),
-                );
+                return task::Poll::Ready(read_control_record(this.inner.as_raw_fd()).map(Some));
             }
         }
 
@@ -136,14 +129,11 @@ where
 // RFC 8446 §5.1 limits a plaintext record to 2^14 bytes.
 const MAX_TLS_PLAINTEXT_RECORD_SIZE: usize = 1 << 14;
 
-fn read_control_record(
-    fd: std::os::fd::RawFd,
-    control_data: &mut ControlBuffer,
-) -> io::Result<KtlsControlRecord> {
-    // Keep control bytes private. Small records fit inline, and larger
-    // records reuse the storage grown by previous reads.
+fn read_control_record(fd: std::os::fd::RawFd) -> io::Result<KtlsControlRecord> {
+    // Keep control bytes private and release any heap storage after this record.
+    let mut control_data = SmallVec::from_buf([0u8; 256]);
     let mut cmsg = nix::cmsg_space!(u8);
-    let (kind, mut filled, mut complete) = recv_control(fd, control_data, &mut cmsg)?;
+    let (kind, mut filled, mut complete) = recv_control(fd, &mut control_data, &mut cmsg)?;
     while !complete {
         if filled == MAX_TLS_PLAINTEXT_RECORD_SIZE {
             return Err(io::Error::new(
