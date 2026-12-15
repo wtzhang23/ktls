@@ -1010,3 +1010,61 @@ async fn interface_reports_alert_separately_from_application_data() {
     );
     assert!(buf.filled().is_empty());
 }
+
+#[test_case::test_matrix([1, 4, 5, 32])]
+#[tokio::test]
+async fn interface_parses_key_update_with_prefilled_buffer(remaining: usize) {
+    let (server, mut client) = ktls_server_rustls_client(KtlsCipherSuite {
+        version: KtlsVersion::TLS13,
+        typ: KtlsCipherType::AesGcm128,
+    })
+    .await;
+    let mut interface = server.into_interface();
+    client
+        .get_mut()
+        .1
+        .refresh_traffic_keys()
+        .unwrap();
+    client
+        .write_all(b"updated")
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    let mut storage = vec![0xa5; remaining + 3];
+    let mut buf = tokio::io::ReadBuf::new(&mut storage);
+    buf.put_slice(b"app");
+    let record = futures_util::future::poll_fn(|cx| {
+        std::pin::Pin::new(&mut interface).poll_read(cx, &mut buf)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        record,
+        Some(ktls::KtlsControlRecord::KeyUpdate(
+            ktls::TlsKeyUpdateRequest::UpdateRequested
+        ))
+    );
+    assert_eq!(buf.filled(), b"app");
+    // Even initialized bytes outside the filled region are visible to callers.
+    assert!(buf.initialized()[3..]
+        .iter()
+        .all(|&byte| byte == 0xa5));
+}
+
+#[tokio::test]
+async fn one_byte_read_consumes_entire_close_notify_record() {
+    let (mut server, mut client) = ktls_server_rustls_client(KtlsCipherSuite {
+        version: KtlsVersion::TLS13,
+        typ: KtlsCipherType::AesGcm128,
+    })
+    .await;
+    client.shutdown().await.unwrap();
+    assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
+    // No trailing alert byte may remain queued in the kernel. A partial
+    // control record would make this raw read return EIO instead.
+    match server.get_ref().try_read(&mut [0; 1]) {
+        Ok(0) => (),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+        result => panic!("unconsumed control data after close_notify: {result:?}"),
+    }
+}

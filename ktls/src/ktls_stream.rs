@@ -3,7 +3,6 @@ use std::os::unix::prelude::AsRawFd;
 use std::pin::Pin;
 use std::task;
 
-use nix::errno::Errno;
 use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, SockaddrIn, TlsGetRecordType};
 use num_enum::FromPrimitive;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -22,6 +21,7 @@ pin_project_lite::pin_project! {
         write_closed: bool,
         read_closed: bool,
         drained: Option<(usize, Vec<u8>)>,
+        control_data: Option<Box<[u8]>>,
     }
 }
 
@@ -35,6 +35,7 @@ where
             write_closed: false,
             read_closed: false,
             drained: drained.map(|drained| (0, drained)),
+            control_data: None,
         }
     }
 
@@ -103,51 +104,11 @@ where
         let filled_before = buf.filled().len();
         let read_res = this.inner.as_mut().poll_read(cx, buf);
         if let task::Poll::Ready(Err(e)) = &read_res {
-            // 5 is a generic "input/output error", it happens when
-            // using poll_read on a kTLS socket that just received
-            // a control message
-            if let Some(5) = e.raw_os_error() {
-                // could be a control message, let's check
-                let fd = this.inner.as_raw_fd();
-
-                // XXX: recvmsg wants a `&mut Vec<u8>` so it's able to resize it
-                // I guess? Or so there's a clear separation between uninitialized
-                // and initialized? We could probably get read of that heap alloc, idk.
-
-                // let mut cmsgspace =
-                //     [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<u8>() as _) as _ }];
-                let mut cmsgspace = Vec::with_capacity(unsafe {
-                    libc::CMSG_SPACE(std::mem::size_of::<u8>() as _) as _
-                });
-
-                let mut iov = [IoSliceMut::new(buf.initialize_unfilled())];
-                let flags = MsgFlags::empty();
-
-                let r = recvmsg::<SockaddrIn>(fd, &mut iov, Some(&mut cmsgspace), flags);
-                let r = match r {
-                    Ok(r) => r,
-                    Err(Errno::EAGAIN) => {
-                        unreachable!("expected a control message, got EAGAIN")
-                    }
-                    Err(e) => {
-                        // ok I guess it really failed then
-                        tracing::trace!(?e, "recvmsg failed");
-                        return Err(e.into()).into();
-                    }
-                };
-                let cmsg = r
-                    .cmsgs()?
-                    .next()
-                    .expect("we should've received exactly one control message");
-
-                let record_type = match cmsg {
-                    ControlMessageOwned::TlsGetRecordType(t) => t,
-                    _ => panic!("unexpected cmsg type: {cmsg:#?}"),
-                };
-
-                let data = r.iovs().next().unwrap_or_default();
-                let ctrl_msg = parse_control_record(record_type, data)?;
-                return task::Poll::Ready(Ok(Some(ctrl_msg)));
+            // A plain read returns EIO when kTLS has a control record queued.
+            if e.raw_os_error() == Some(libc::EIO) {
+                return task::Poll::Ready(
+                    read_control_record(this.inner.as_raw_fd(), this.control_data).map(Some),
+                );
             }
         }
 
@@ -165,6 +126,44 @@ where
 
         read_res.map(|res| res.map(|_| None))
     }
+}
+
+// RFC 8446 §5.1 limits a plaintext record to 2^14 bytes.
+const MAX_TLS_PLAINTEXT_RECORD_SIZE: usize = 1 << 14;
+
+fn read_control_record(
+    fd: std::os::fd::RawFd,
+    control_data: &mut Option<Box<[u8]>>,
+) -> io::Result<KtlsControlRecord> {
+    // Keep decrypted control bytes out of caller-visible ReadBuf storage.
+    // TODO: Optimize small records with private inline storage and grow only when needed.
+    let data = control_data
+        .get_or_insert_with(|| vec![0; MAX_TLS_PLAINTEXT_RECORD_SIZE].into_boxed_slice());
+    let mut cmsg = nix::cmsg_space!(u8);
+    let mut iov = [IoSliceMut::new(data)];
+    let msg = loop {
+        match recvmsg::<SockaddrIn>(fd, &mut iov, Some(&mut cmsg), MsgFlags::empty()) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            result => break result?,
+        }
+    };
+    if msg.bytes == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let Some(ControlMessageOwned::TlsGetRecordType(kind)) = msg.cmsgs()?.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing TLS record type",
+        ));
+    };
+    if !msg.flags.contains(MsgFlags::MSG_EOR) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete TLS control record",
+        ));
+    }
+    let count = msg.bytes;
+    parse_control_record(kind, &data[..count])
 }
 
 impl<IO> AsyncWrite for KtlsInterface<IO>
@@ -257,11 +256,6 @@ fn parse_control_record(
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid TLS control record");
     match record_type {
         TlsGetRecordType::Alert => match data {
-            // Preserve the existing close_notify fallback for one-byte reads.
-            &[level] => Ok(KtlsControlRecord::Alert(
-                TlsAlertLevel::from_primitive(level),
-                TlsAlertDescription::CloseNotify,
-            )),
             &[level, description] => Ok(KtlsControlRecord::Alert(
                 TlsAlertLevel::from_primitive(level),
                 TlsAlertDescription::from_primitive(description),
@@ -626,7 +620,7 @@ mod tests {
             parse_control_record(TlsGetRecordType::Alert, &[2, 99]).unwrap(),
             KtlsControlRecord::Alert(TlsAlertLevel::Fatal, TlsAlertDescription::Other(99))
         );
-        for data in [&[][..], &[1, 0, 0]] {
+        for data in [&[][..], &[1], &[1, 0, 0]] {
             assert!(parse_control_record(TlsGetRecordType::Alert, data).is_err());
         }
         for data in [&[][..], &[4, 0, 0, 0], &[99]] {
