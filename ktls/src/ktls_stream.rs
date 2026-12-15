@@ -6,10 +6,14 @@ use std::task;
 use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, SockaddrIn, TlsGetRecordType};
 use num_enum::FromPrimitive;
 use rustls::kernel::KernelConnection;
+use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::ffi::{send_close_notify, send_key_update, setup_tls_info, Direction};
 use crate::{AsyncReadReady, AsyncWriteReady, CryptoInfo};
+
+const INLINE_CONTROL_SIZE: usize = 256;
+type ControlBuffer = SmallVec<[u8; INLINE_CONTROL_SIZE]>;
 
 pin_project_lite::pin_project! {
     /// High-level interface for data and control messages received from the kernel.
@@ -22,7 +26,7 @@ pin_project_lite::pin_project! {
         write_closed: bool,
         read_closed: bool,
         drained: Option<(usize, Vec<u8>)>,
-        control_data: Vec<u8>,
+        control_data: ControlBuffer,
     }
 }
 
@@ -36,7 +40,7 @@ where
             write_closed: false,
             read_closed: false,
             drained: drained.map(|drained| (0, drained)),
-            control_data: Vec::new(),
+            control_data: ControlBuffer::from_buf([0; INLINE_CONTROL_SIZE]),
         }
     }
 
@@ -134,24 +138,13 @@ const MAX_TLS_PLAINTEXT_RECORD_SIZE: usize = 1 << 14;
 
 fn read_control_record(
     fd: std::os::fd::RawFd,
-    control_data: &mut Vec<u8>,
+    control_data: &mut ControlBuffer,
 ) -> io::Result<KtlsControlRecord> {
-    // Keep control bytes private. Alerts, KeyUpdates and small tickets fit
-    // on the stack without allocating a payload buffer.
-    let mut small = [0; 256];
+    // Keep control bytes private. Small records fit inline, and larger
+    // records reuse the storage grown by previous reads.
     let mut cmsg = nix::cmsg_space!(u8);
-    let (kind, mut filled, complete) = recv_control(fd, &mut small, &mut cmsg)?;
-    if complete {
-        return parse_control_record(kind, &small[..filled]);
-    }
-
-    // kTLS has already decrypted the whole record. Grow only as needed and
-    // reuse the high-water mark for subsequent large records.
-    if control_data.is_empty() {
-        control_data.resize(small.len() * 2, 0);
-    }
-    control_data[..filled].copy_from_slice(&small[..filled]);
-    loop {
+    let (kind, mut filled, mut complete) = recv_control(fd, control_data, &mut cmsg)?;
+    while !complete {
         if filled == MAX_TLS_PLAINTEXT_RECORD_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -169,10 +162,9 @@ fn read_control_record(
             ));
         }
         filled += count;
-        if end {
-            return parse_control_record(kind, &control_data[..filled]);
-        }
+        complete = end;
     }
+    parse_control_record(kind, &control_data[..filled])
 }
 
 fn recv_control(
