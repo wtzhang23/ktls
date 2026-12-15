@@ -157,10 +157,12 @@ macro_rules! handshake_driver {
 handshake_driver!(client_handshake, UnbufferedClientConnection);
 handshake_driver!(server_handshake, UnbufferedServerConnection);
 
-async fn pair(
-    ktls_client: bool,
+async fn endpoints(
     suite: rustls::SupportedCipherSuite,
-) -> (KtlsStream<GatedIo>, tokio_rustls::TlsStream<TcpStream>) {
+) -> (
+    (TcpStream, Arc<rustls::ClientConfig>),
+    (TcpStream, Arc<rustls::ServerConfig>),
+) {
     let ckey = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut provider = default_provider();
     provider.cipher_suites = vec![suite];
@@ -196,8 +198,14 @@ async fn pair(
         TcpStream::connect(listener.local_addr().unwrap()),
         listener.accept()
     );
-    let mut client_io = client_io.unwrap();
-    let mut server_io = server_io.unwrap().0;
+    ((client_io.unwrap(), client), (server_io.unwrap().0, server))
+}
+
+async fn pair(
+    ktls_client: bool,
+    suite: rustls::SupportedCipherSuite,
+) -> (KtlsStream<GatedIo>, tokio_rustls::TlsStream<TcpStream>) {
+    let ((mut client_io, client), (mut server_io, server)) = endpoints(suite).await;
     if ktls_client {
         let offload = async {
             let mut conn =
@@ -372,7 +380,10 @@ async fn cancelled_reads_preserve_blocked_key_update_responses(operation: &str) 
 // key. This endpoint only receives data afterward; its RX update must work
 // without sending a response to the peer's UpdateNotRequested notification.
 fn request_peer_update(socket: &GatedIo) {
-    let mut payload = [24u8, 0, 0, 1, 1];
+    send_handshake(socket, &mut [24, 0, 0, 1, 1]);
+}
+
+fn send_handshake(socket: &impl AsRawFd, payload: &mut [u8]) {
     let mut control = [0usize; 3];
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
@@ -392,7 +403,7 @@ fn request_peer_update(socket: &GatedIo) {
         *libc::CMSG_DATA(header) = 22; // Handshake
         assert_eq!(
             libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL),
-            5
+            payload.len() as isize
         );
     }
 }
@@ -534,6 +545,54 @@ async fn failed_key_update_response_is_terminal() {
                 .load(Ordering::SeqCst),
             1
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn control_records_across_stack_buffer_boundary() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let suite = default_provider()
+            .cipher_suites
+            .into_iter()
+            .find(|s| s.tls13().is_some())
+            .unwrap();
+        let ((mut rx, client), (mut tx, server)) = endpoints(suite).await;
+        let mut client =
+            UnbufferedClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
+        let mut server = UnbufferedServerConnection::new(server).unwrap();
+        tokio::join!(
+            client_handshake(&mut rx, &mut client),
+            server_handshake(&mut tx, &mut server)
+        );
+        let mut rx = KtlsStream::from_unbuffered_client(rx, client)
+            .unwrap()
+            .into_interface();
+        let mut tx = KtlsStream::from_unbuffered_server(tx, server).unwrap();
+
+        // An ignored handshake record must be consumed exactly once, even
+        // after a larger record has grown the reusable buffer.
+        for len in [255, 256, 257, 16384, 513, 256] {
+            let mut record = vec![0; len];
+            record[0] = 4; // NewSessionTicket
+            record[2..4].copy_from_slice(&((len - 4) as u16).to_be_bytes());
+            send_handshake(tx.get_ref(), &mut record);
+            tx.write_all(b"x").await.unwrap();
+            let mut storage = [0xa5];
+            let mut buf = ReadBuf::new(&mut storage);
+            let control = std::future::poll_fn(|cx| Pin::new(&mut rx).poll_read(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(control, Some(ktls::KtlsControlRecord::Unknown));
+            assert!(buf.filled().is_empty());
+            assert_eq!(buf.initialized(), &[0xa5]);
+            let next = std::future::poll_fn(|cx| Pin::new(&mut rx).poll_read(cx, &mut buf))
+                .await
+                .unwrap();
+            assert_eq!(next, None);
+            assert_eq!(buf.filled(), b"x");
+        }
     })
     .await
     .unwrap();

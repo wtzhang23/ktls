@@ -22,7 +22,7 @@ pin_project_lite::pin_project! {
         write_closed: bool,
         read_closed: bool,
         drained: Option<(usize, Vec<u8>)>,
-        control_data: Option<Box<[u8]>>,
+        control_data: Vec<u8>,
     }
 }
 
@@ -36,7 +36,7 @@ where
             write_closed: false,
             read_closed: false,
             drained: drained.map(|drained| (0, drained)),
-            control_data: None,
+            control_data: Vec::new(),
         }
     }
 
@@ -134,16 +134,55 @@ const MAX_TLS_PLAINTEXT_RECORD_SIZE: usize = 1 << 14;
 
 fn read_control_record(
     fd: std::os::fd::RawFd,
-    control_data: &mut Option<Box<[u8]>>,
+    control_data: &mut Vec<u8>,
 ) -> io::Result<KtlsControlRecord> {
-    // Keep decrypted control bytes out of caller-visible ReadBuf storage.
-    // TODO: Optimize small records with private inline storage and grow only when needed.
-    let data = control_data
-        .get_or_insert_with(|| vec![0; MAX_TLS_PLAINTEXT_RECORD_SIZE].into_boxed_slice());
+    // Keep control bytes private. Alerts, KeyUpdates and small tickets fit
+    // on the stack without allocating a payload buffer.
+    let mut small = [0; 256];
     let mut cmsg = nix::cmsg_space!(u8);
+    let (kind, mut filled, complete) = recv_control(fd, &mut small, &mut cmsg)?;
+    if complete {
+        return parse_control_record(kind, &small[..filled]);
+    }
+
+    // kTLS has already decrypted the whole record. Grow only as needed and
+    // reuse the high-water mark for subsequent large records.
+    if control_data.is_empty() {
+        control_data.resize(small.len() * 2, 0);
+    }
+    control_data[..filled].copy_from_slice(&small[..filled]);
+    loop {
+        if filled == MAX_TLS_PLAINTEXT_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized TLS control record",
+            ));
+        }
+        if filled == control_data.len() {
+            control_data.resize((filled * 2).min(MAX_TLS_PLAINTEXT_RECORD_SIZE), 0);
+        }
+        let (next, count, end) = recv_control(fd, &mut control_data[filled..], &mut cmsg)?;
+        if next != kind {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS record type changed mid-record",
+            ));
+        }
+        filled += count;
+        if end {
+            return parse_control_record(kind, &control_data[..filled]);
+        }
+    }
+}
+
+fn recv_control(
+    fd: std::os::fd::RawFd,
+    data: &mut [u8],
+    cmsg: &mut Vec<u8>,
+) -> io::Result<(TlsGetRecordType, usize, bool)> {
     let mut iov = [IoSliceMut::new(data)];
     let msg = loop {
-        match recvmsg::<SockaddrIn>(fd, &mut iov, Some(&mut cmsg), MsgFlags::empty()) {
+        match recvmsg::<SockaddrIn>(fd, &mut iov, Some(cmsg), MsgFlags::empty()) {
             Err(nix::errno::Errno::EINTR) => continue,
             result => break result?,
         }
@@ -157,14 +196,7 @@ fn read_control_record(
             "missing TLS record type",
         ));
     };
-    if !msg.flags.contains(MsgFlags::MSG_EOR) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete TLS control record",
-        ));
-    }
-    let count = msg.bytes;
-    parse_control_record(kind, &data[..count])
+    Ok((kind, msg.bytes, msg.flags.contains(MsgFlags::MSG_EOR)))
 }
 
 impl<IO> AsyncWrite for KtlsInterface<IO>
