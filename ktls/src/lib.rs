@@ -30,6 +30,7 @@ pub use crate::ffi::CryptoInfo;
 use crate::ffi::{setup_tls_info, setup_ulp, KtlsCompatibilityError};
 pub use crate::ktls_stream::{
     KtlsControlRecord, KtlsInterface, KtlsStream, TlsAlertDescription, TlsAlertLevel,
+    TlsKeyUpdateRequest,
 };
 
 #[derive(Debug, Default)]

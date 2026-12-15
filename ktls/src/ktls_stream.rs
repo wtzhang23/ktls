@@ -145,95 +145,8 @@ where
                     _ => panic!("unexpected cmsg type: {cmsg:#?}"),
                 };
 
-                let ctrl_msg = match record_type {
-                    TlsGetRecordType::ChangeCipherSpec => {
-                        panic!("change_cipher_spec isn't supported by the ktls crate")
-                    }
-                    TlsGetRecordType::Alert => {
-                        // the alert level and description are in iovs
-                        let iov = r
-                            .iovs()
-                            .next()
-                            .expect("expected data in iovs");
-
-                        match iov {
-                            [] => {
-                                // we have an early return case for that
-                                unreachable!();
-                            }
-                            &[level] => {
-                                // https://github.com/facebookincubator/fizz/blob/fff6d9d49d3c554ab66b58822d1e1fe93e8d80f2/fizz/experimental/ktls/AsyncKTLSSocket.cpp#L144
-                                //
-                                // Since all alerts (even warning-level alerts)
-                                // signal the abort of a TLS session, we do not
-                                // need to worry about additional application
-                                // data.
-                                //
-                                // If we only have half the alert (because the
-                                // user passed a buffer of size 1), just assume
-                                // it's a close_notify
-                                KtlsControlRecord::Alert(
-                                    TlsAlertLevel::from_primitive(level),
-                                    TlsAlertDescription::CloseNotify,
-                                )
-                            }
-                            &[level, description] => KtlsControlRecord::Alert(
-                                TlsAlertLevel::from_primitive(level),
-                                TlsAlertDescription::from_primitive(description),
-                            ),
-                            _ => {
-                                unreachable!(
-                                    "TLS alerts are exactly 2 bytes, your kTLS is misbehaving"
-                                );
-                            }
-                        }
-                    }
-                    TlsGetRecordType::Handshake => {
-                        // https://www.rfc-editor.org/info/rfc9846/#appendix-B.3
-                        const MSG_NEW_SESSION_TICKET: u8 = 4;
-                        const MSG_KEY_UPDATE: u8 = 24;
-                        let message_type = r
-                            .iovs()
-                            .next()
-                            .and_then(|iov| iov.first());
-                        match message_type {
-                            Some(&MSG_KEY_UPDATE) => {
-                                // KeyUpdate is fatal: This crate cannot switch traffic
-                                // keys, so every read after the peer rekeys would fail
-                                // to decrypt. Recent kernels (6.14+) support rekeying,
-                                // but it's not implemented here.
-                                return task::Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::Unsupported,
-                                    "peer sent a TLS 1.3 KeyUpdate, which is currently unsupported by the ktls crate",
-                                )));
-                            }
-                            Some(&MSG_NEW_SESSION_TICKET) => {
-                                // NewSessionTicket is safe to ignore: A ticket only
-                                // matters if you want to resume later. Dropping it
-                                // doesn't affect the current connection.
-                                tracing::trace!("ignoring NewSessionTicket")
-                            }
-                            other => {
-                                tracing::trace!(?other, "ignoring unexpected handshake message");
-                            }
-                        }
-                        KtlsControlRecord::Unknown
-                    }
-                    TlsGetRecordType::ApplicationData => {
-                        unreachable!(
-                            "received TLS application in recvmsg, this is supposed to happen in the poll_read codepath"
-                        )
-                    }
-                    TlsGetRecordType::Unknown(t) => {
-                        // just ignore the record?
-                        tracing::trace!("received record_type {t:#?}");
-                        KtlsControlRecord::Unknown
-                    }
-                    _ => {
-                        tracing::trace!("received unsupported record type");
-                        KtlsControlRecord::Unknown
-                    }
-                };
+                let data = r.iovs().next().unwrap_or_default();
+                let ctrl_msg = parse_control_record(record_type, data)?;
                 return task::Poll::Ready(Ok(Some(ctrl_msg)));
             }
         }
@@ -330,8 +243,52 @@ pub enum TlsAlertDescription {
     Other(u8),
 }
 
+/// Whether a peer requests a reciprocal TLS 1.3 key update.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum TlsKeyUpdateRequest {
+    UpdateNotRequested,
+    UpdateRequested,
+}
+
+fn parse_control_record(
+    record_type: TlsGetRecordType,
+    data: &[u8],
+) -> io::Result<KtlsControlRecord> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid TLS control record");
+    match record_type {
+        TlsGetRecordType::Alert => match data {
+            // Preserve the existing close_notify fallback for one-byte reads.
+            &[level] => Ok(KtlsControlRecord::Alert(
+                TlsAlertLevel::from_primitive(level),
+                TlsAlertDescription::CloseNotify,
+            )),
+            &[level, description] => Ok(KtlsControlRecord::Alert(
+                TlsAlertLevel::from_primitive(level),
+                TlsAlertDescription::from_primitive(description),
+            )),
+            _ => Err(invalid()),
+        },
+        TlsGetRecordType::Handshake => {
+            // KeyUpdate must end at a record boundary and contain exactly one byte.
+            // Other post-handshake messages retain the existing ignore behavior.
+            if data.first() != Some(&24) {
+                return Ok(KtlsControlRecord::Unknown);
+            }
+            let request = match data {
+                [24, 0, 0, 1, 0] => TlsKeyUpdateRequest::UpdateNotRequested,
+                [24, 0, 0, 1, 1] => TlsKeyUpdateRequest::UpdateRequested,
+                _ => return Err(invalid()),
+            };
+            Ok(KtlsControlRecord::KeyUpdate(request))
+        }
+        _ => Ok(KtlsControlRecord::Unknown),
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub enum KtlsControlRecord {
+    /// TLS 1.3 traffic key update.
+    KeyUpdate(TlsKeyUpdateRequest),
     /// TLS alert
     Alert(TlsAlertLevel, TlsAlertDescription),
     /// Catch-all for unknown or unsupported records
@@ -428,6 +385,10 @@ where
                         }
                     }
                 }
+                KtlsControlRecord::KeyUpdate(_) => return task::Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "peer sent a TLS 1.3 KeyUpdate, which is currently unsupported by the ktls crate",
+                ))),
                 KtlsControlRecord::Unknown => {} // ignore record and continue looping
             }
         }
@@ -617,5 +578,62 @@ mod tests {
         let (drained, io) = stream.into_interface().into_raw();
         assert_eq!(drained.unwrap(), b"drained");
         assert!(io.eof);
+    }
+    #[test]
+    fn parses_both_key_update_requests() {
+        for (value, expected) in [
+            (0, TlsKeyUpdateRequest::UpdateNotRequested),
+            (1, TlsKeyUpdateRequest::UpdateRequested),
+        ] {
+            assert_eq!(
+                parse_control_record(TlsGetRecordType::Handshake, &[24, 0, 0, 1, value]).unwrap(),
+                KtlsControlRecord::KeyUpdate(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_key_updates() {
+        let valid = [24, 0, 0, 1, 0];
+        for len in 1..valid.len() {
+            assert_eq!(
+                parse_control_record(TlsGetRecordType::Handshake, &valid[..len])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for data in [
+            &[24, 0, 0, 0, 0][..],
+            &[24, 0, 0, 2, 0],
+            &[24, 1, 0, 1, 0],
+            &[24, 0, 0, 1, 2],
+            &[24, 0, 0, 1, 255],
+            &[24, 0, 0, 1, 0, 0],
+        ] {
+            assert_eq!(
+                parse_control_record(TlsGetRecordType::Handshake, data)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn parses_alerts_and_ignores_other_handshakes() {
+        assert_eq!(
+            parse_control_record(TlsGetRecordType::Alert, &[2, 99]).unwrap(),
+            KtlsControlRecord::Alert(TlsAlertLevel::Fatal, TlsAlertDescription::Other(99))
+        );
+        for data in [&[][..], &[1, 0, 0]] {
+            assert!(parse_control_record(TlsGetRecordType::Alert, data).is_err());
+        }
+        for data in [&[][..], &[4, 0, 0, 0], &[99]] {
+            assert_eq!(
+                parse_control_record(TlsGetRecordType::Handshake, data).unwrap(),
+                KtlsControlRecord::Unknown
+            );
+        }
     }
 }
